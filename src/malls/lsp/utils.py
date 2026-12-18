@@ -4,18 +4,21 @@ from pathlib import Path
 
 import tree_sitter_mal as ts_mal
 from pylsp_jsonrpc.endpoint import Endpoint
-from tree_sitter import Language, Node, Parser
+from tree_sitter import Language, Node, Parser, Point
 from uritools import urisplit
 
+from ..ts.semantic import complete_in_context
 from ..ts.utils import (
     INCLUDED_FILES_QUERY,
     find_comments_function,
-    find_meta_comment_function,
+    find_documented_node,
     find_symbols_in_current_scope,
     lsp_to_tree_sitter_position,
     query_for_error_nodes,
     run_query,
+    tree_sitter_to_lsp_position,
 )
+from .builtin_docs import tag_hover, ttc_hover
 from .classes import Document
 from .models import Position
 
@@ -46,7 +49,9 @@ def recursive_parsing(
 
     while captures:
         # build file path
-        file_name = os.path.join(uri_prec, captures.pop(0).text.decode().strip('"'))
+        file_name = os.path.normpath(
+            os.path.join(uri_prec, captures.pop(0).text.decode().strip('"'))
+        )
 
         # if the file has already been processed, ignore it
         # (this can happen if file A was opened with a didOpen notification
@@ -79,11 +84,80 @@ def recursive_parsing(
         included_file_node = included_file_document.tree.root_node
         new_captures = run_query(included_file_node, INCLUDED_FILES_QUERY)
         if new_captures:
+            # includes are relative to the file that contains them
             recursive_parsing(
-                uri_prec, new_captures["file_name"], storage, included_file_uri, diagnostics_storage
+                os.path.dirname(included_file_uri),
+                new_captures["file_name"],
+                storage,
+                included_file_uri,
+                diagnostics_storage,
             )
 
     return storage
+
+
+def _included_paths(source: bytes, directory: str) -> list[str]:
+    captures = run_query(PARSER.parse(source).root_node, INCLUDED_FILES_QUERY)
+    if not captures:
+        return []
+    return [
+        os.path.normpath(os.path.join(directory, node.text.decode().strip('"')))
+        for node in captures["file_name"]
+    ]
+
+
+def load_including_files(
+    doc_path: str, workspace_roots: list[str], storage: dict, diagnostics_storage: dict
+) -> None:
+    """
+    Files are only known to the server if they were opened or included by an opened file.
+    A file such as `assets.mal` is usually included by a main file that is never opened, so
+    the other files that main file includes (e.g. the associations) would be invisible.
+    This finds the `.mal` files in the workspace that (transitively) include `doc_path`
+    and parses them, together with everything they include.
+    """
+
+    roots = workspace_roots or [os.path.dirname(doc_path)]
+
+    included_by: dict[str, set[str]] = {}
+    for root in roots:
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if not d.startswith(".") and d != "node_modules"]
+            for filename in filenames:
+                if not filename.endswith(".mal"):
+                    continue
+                path = os.path.normpath(os.path.join(dirpath, filename))
+                try:
+                    with open(path, "rb") as file:
+                        source = file.read()
+                except OSError:
+                    continue
+                for included in _included_paths(source, dirpath):
+                    included_by.setdefault(included, set()).add(path)
+
+    # walk up the include graph from the opened file
+    ancestors: set[str] = set()
+    pending = [doc_path]
+    while pending:
+        for includer in included_by.get(pending.pop(), ()):
+            if includer not in ancestors:
+                ancestors.add(includer)
+                pending.append(includer)
+
+    for ancestor in sorted(ancestors):
+        if ancestor in storage:
+            continue
+        with open(ancestor, "rb") as file:
+            source = file.read()
+        tree = PARSER.parse(source)
+        storage[ancestor] = Document(tree, source, ancestor)
+        recursive_parsing(
+            os.path.dirname(ancestor),
+            [*(run_query(tree.root_node, INCLUDED_FILES_QUERY) or {}).get("file_name", [])],
+            storage,
+            ancestor,
+            diagnostics_storage,
+        )
 
 
 def path_to_uri(filepath: str) -> str:
@@ -111,9 +185,16 @@ def send_diagnostics(diagnostics: list, file_uri: str, endpoint: Endpoint) -> No
     return
 
 
-def get_completion_list(doc: Document, pos: Position) -> list:
+def get_completion_list(doc: Document, pos: Position, storage: dict | None = None) -> list:
     # convert LSP position to TS point
     point = lsp_to_tree_sitter_position(doc.text, pos)
+
+    # prefer suggestions that fit the context (fields after a `.`, assets in `extends`, ...)
+    if storage is not None:
+        line = doc.text.split(b"\n")[pos.line].decode(errors="replace")
+        contextual = complete_in_context(doc, point, line[: pos.character], storage)
+        if contextual is not None:
+            return contextual
 
     # get completion items
     user_symbols, keywords = find_symbols_in_current_scope(doc.tree.walk(), point)
@@ -128,31 +209,109 @@ def get_completion_list(doc: Document, pos: Position) -> list:
     return completion_list
 
 
-def build_markdown_meta_comments(meta_comments: list[Node]):
-    markdown = ""
+def build_markdown_meta_comments(meta_comments: list[Node]) -> str:
+    entries = []
     for meta_comment in meta_comments:
         meta_id = meta_comment.child_by_field_name("id").text.decode()
         meta_info = meta_comment.child_by_field_name("info").text.decode()
-        markdown += f"- **{meta_id}**: {meta_info}\n"
-    return markdown
+        meta_info = meta_info.removeprefix('"').removesuffix('"').replace('\\"', '"')
+        entries.append(f"**{meta_id}**: {meta_info}")
+    return "\n\n".join(entries)
 
 
-def sanitize_comment(comment: str):
-    sanitized_comment = ""
-    for line in comment:
-        line = line.lstrip("/*")
-        line = line.lstrip("*")
-        line = line.lstrip("//")
-        line = line.rstrip("*/")
-        sanitized_comment += line if line != "\n" else ""
-    return sanitized_comment
+def sanitize_comment(comment: str) -> list[str]:
+    """Strips the comment delimiters and returns the text lines."""
+    lines = []
+    for line in comment.strip().removeprefix("/*").removesuffix("*/").splitlines():
+        line = line.strip().removeprefix("//").removeprefix("*").strip()
+        if line:
+            lines.append(line)
+    return lines
 
 
-def build_markdown_comments(comments: list[Node]):
-    markdown = ""
+def build_markdown_comments(comments: list[Node]) -> str:
+    lines = []
     for comment in comments:
-        markdown += f"{sanitize_comment(comment.text.decode())}\n"
-    return markdown
+        lines.extend(sanitize_comment(comment.text.decode()))
+    # two trailing spaces make markdown keep the line breaks
+    return "  \n".join(lines)
+
+
+def build_markdown_signature(node: Node) -> str:
+    """Code blocks with where the declaration lives and its declaration line."""
+    text = node.text.decode()
+    if node.type == "association":
+        # leave out the meta information that can follow the association
+        right_id = node.child_by_field_name("right_id")
+        declaration = text[: right_id.end_byte - node.start_byte]
+    elif node.type in ("asset_declaration", "category_declaration"):
+        # the header up to the meta information or body, on a single line
+        meta_ids = {meta.id for meta in node.children_by_field_name("meta")}
+        header = []
+        for child in node.children:
+            if child.id in meta_ids or child.type == "{":
+                break
+            if child.type != "comment":
+                header.append(child.text.decode())
+        declaration = " ".join(header)
+    else:
+        declaration = text.splitlines()[0].strip().removesuffix("{").strip()
+
+    parents = []
+    parent = node.parent
+    while parent is not None:
+        if parent.type in ("asset_declaration", "category_declaration"):
+            parents.append(parent.child_by_field_name("id").text.decode())
+        parent = parent.parent
+
+    blocks = []
+    if parents:
+        blocks.append(f"```mal\n{'.'.join(reversed(parents))}\n```")
+    blocks.append(f"```mal\n{declaration}\n```")
+    return "\n".join(blocks)
+
+
+def builtin_hover(node: Node) -> str | None:
+    """Hover for `@tags` and TTC names, which are not declared anywhere."""
+    parent = node.parent
+    if parent is None:
+        return None
+    name = node.text.decode()
+    is_tag = parent.type == "attack_step" and any(
+        tag.id == node.id for tag in parent.children_by_field_name("tag")
+    )
+    if is_tag:
+        return tag_hover(name)
+    if parent.type == "ttc" or (
+        parent.type == "ttc_distribution" and parent.child_by_field_name("id") == node
+    ):
+        return ttc_hover(name)
+    return None
+
+
+def get_document_links(doc: Document) -> list[dict]:
+    """Links for the file names in `include` declarations that point to existing files."""
+    captures = run_query(doc.tree.root_node, INCLUDED_FILES_QUERY)
+    links = []
+    for string in captures.get("file_name", []):
+        target = os.path.normpath(
+            os.path.join(os.path.dirname(doc.uri), string.text.decode().strip('"'))
+        )
+        if not Path(target).is_file():
+            continue
+        # leave out the quotes so only the file name is underlined
+        start = Point(string.start_point.row, string.start_point.column + 1)
+        end = Point(string.end_point.row, string.end_point.column - 1)
+        links.append(
+            {
+                "range": {
+                    "start": tree_sitter_to_lsp_position(doc.text, start).model_dump(),
+                    "end": tree_sitter_to_lsp_position(doc.text, end).model_dump(),
+                },
+                "target": path_to_uri(target),
+            }
+        )
+    return links
 
 
 def get_hover_info(doc: Document, pos: Position, storage: dict) -> str:
@@ -168,19 +327,27 @@ def get_hover_info(doc: Document, pos: Position, storage: dict) -> str:
     if node.type != "identifier":
         return ""  # we can only find comments for identifiers
 
-    # TODO write better hover info
+    if (builtin := builtin_hover(node)) is not None:
+        return builtin
 
-    # get meta comments
-    meta_title = "## **Meta comments**\n"
-    meta_comments = find_meta_comment_function(node, node.text, doc.uri, storage)
-    meta_markdown = build_markdown_meta_comments(meta_comments)
+    documented_node, documented_uri = find_documented_node(node, node.text, doc.uri, storage)
+    if documented_node is None:
+        return ""
 
-    # get regular comments
-    comments_title = "## **Comments**\n"
-    comments = find_comments_function(node, node.text, doc.uri, storage)
-    comments_markdown = build_markdown_comments(comments)
+    # comments are attached to the line of the name, which is not always the first line
+    anchor = documented_node.child_by_field_name("id") or documented_node
+    comments = find_comments_function(anchor, anchor.text, documented_uri, storage)
+    meta_comments = documented_node.children_by_field_name("meta")
 
-    if meta_markdown and comments_markdown:
-        return meta_title + meta_markdown + "---\n" + comments_title + comments_markdown
+    # the description first, then the meta entries
+    documentation = "\n\n".join(
+        section
+        for section in (
+            build_markdown_comments(comments),
+            build_markdown_meta_comments(meta_comments),
+        )
+        if section
+    )
 
-    return meta_title + meta_markdown if meta_markdown else comments_title + comments_markdown
+    signature = build_markdown_signature(documented_node)
+    return f"{signature}\n\n---\n\n{documentation}" if documentation else signature
